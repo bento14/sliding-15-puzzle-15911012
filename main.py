@@ -19,8 +19,9 @@ found at a bound that no shorter solution can beat.
 Tables are stored in tables.txt as (pdb - manhattan) // 2 in permutation
 rank order, compressed (lzma) and base64-encoded.  The parity fact
 pdb == manhattan (mod 2) makes the halving exact.  At run time each table
-is decompressed once and lazily scattered into direct-indexed bytearrays as abstract states
-are first met, so the inner search loop is plain bytearray lookups.  A transposition table
+is decompressed once and lazily scattered into direct-indexed mmap caches
+(storing residual + 1, with 0 = unknown) as abstract states are first met,
+so the inner search loop is plain cache lookups.  A transposition table
 keeps, per board, a proven lower bound on the remaining depth learned
 from failed IDA* iterations and prunes revisits that cannot beat the
 current bound.
@@ -33,6 +34,7 @@ With no /input directory it reads boards from stdin and writes to stdout
 
 import base64
 import lzma
+import mmap
 import os
 import sys
 
@@ -111,9 +113,15 @@ def load_tables():
 
 
 RANK = load_tables()
-# Direct-indexed scatter caches, sentinel-filled (255 = unknown yet).
+# Direct-indexed scatter caches.  Anonymous mmap pages start zero-filled
+# with no startup fill cost; 0 = unknown yet, stored value is residual + 1.
 # Abstract code is 5 tile nibbles + blank nibble (24 bits).
-DIRECT = [bytearray([255]) * (1 << 24) for _ in range(6)]
+DIRECT = [mmap.mmap(-1, 1 << 24) for _ in range(6)]
+
+# Popcount / power-of-two / low-mask lookups for permutation ranking.
+BC = [bin(i).count("1") for i in range(65536)]
+POW2 = [1 << i for i in range(16)]
+MASKLT = [(1 << i) - 1 for i in range(16)]
 
 # Rank-prefix table for the low four nibbles of a five-tile code:
 # A[lo] = (partial_rank << 16) | used_mask, where partial_rank uses the
@@ -137,18 +145,25 @@ for _p0 in range(16):
                     | (_m2 | (1 << _p3))
 
 
-def scatter5(gi, code):
-    """Residual for a five-tile group code, via its permutation rank."""
-    a = A[code & 65535]
-    mask = a & 65535
-    p4 = (code >> 16) & 15
-    blank = code >> 20
-    q4 = p4 - (mask & ((1 << p4) - 1)).bit_count()
-    mask |= 1 << p4
-    q5 = blank - (mask & ((1 << blank) - 1)).bit_count()
-    r = RANK[gi][(a >> 16) + q4 * 11 + q5]
-    DIRECT[gi][code] = r
-    return r
+def make_scatter(rank, direct):
+    """Scatter closure for one group: residual + 1 for a group code,
+    via its permutation rank, cached into that group's direct cache."""
+    def scatter(code, _A=A, _BC=BC, _POW2=POW2, _MASKLT=MASKLT,
+                _rank=rank, _direct=direct):
+        a = _A[code & 65535]
+        mask = a & 65535
+        p4 = (code >> 16) & 15
+        blank = code >> 20
+        q4 = p4 - _BC[mask & _MASKLT[p4]]
+        mask |= _POW2[p4]
+        q5 = blank - _BC[mask & _MASKLT[blank]]
+        r = _rank[(a >> 16) + q4 * 11 + q5] + 1
+        _direct[code] = r
+        return r
+    return scatter
+
+
+SCATTER = [make_scatter(RANK[_gi], DIRECT[_gi]) for _gi in range(6)]
 
 
 
@@ -172,26 +187,27 @@ def solve(board):
     d0, d1, d2, d3, d4, d5 = DIRECT
     b0 = pos[0]
     b20 = b0 << 20
+    # Cached values are residual + 1 (0 = unknown), hence the -3 sums.
     r0 = d0[codes[0] | b20]
-    if r0 == 255:
-        r0 = scatter5(0, codes[0] | b20)
+    if r0 == 0:
+        r0 = SCATTER[0](codes[0] | b20)
     r1 = d1[codes[1] | b20]
-    if r1 == 255:
-        r1 = scatter5(1, codes[1] | b20)
+    if r1 == 0:
+        r1 = SCATTER[1](codes[1] | b20)
     r2 = d2[codes[2] | b20]
-    if r2 == 255:
-        r2 = scatter5(2, codes[2] | b20)
+    if r2 == 0:
+        r2 = SCATTER[2](codes[2] | b20)
     r3 = d3[codes[3] | b20]
-    if r3 == 255:
-        r3 = scatter5(3, codes[3] | b20)
+    if r3 == 0:
+        r3 = SCATTER[3](codes[3] | b20)
     r4 = d4[codes[4] | b20]
-    if r4 == 255:
-        r4 = scatter5(4, codes[4] | b20)
+    if r4 == 0:
+        r4 = SCATTER[4](codes[4] | b20)
     r5 = d5[codes[5] | b20]
-    if r5 == 255:
-        r5 = scatter5(5, codes[5] | b20)
-    s1 = r0 + r1 + r2
-    s2 = r3 + r4 + r5
+    if r5 == 0:
+        r5 = SCATTER[5](codes[5] | b20)
+    s1 = r0 + r1 + r2 - 3
+    s2 = r3 + r4 + r5 - 3
     h = manh + 2 * (s1 if s1 > s2 else s2)
 
     # Depth parity is fixed by the permutation parity (blank = 16th item),
@@ -212,15 +228,34 @@ def solve(board):
     for i, t in enumerate(board):
         code0 |= t << (4 * i)
 
-    def dfs(g, blank, prev, c0, c1, c2, c3, c4, c5, manh, code,
-            _NEI2=NEI2, _INFO=INFO, _DM=DM, _s5=scatter5,
-            _ttget=tt.get):
+    def dfs(g, bound, blank, prev, c0, c1, c2, c3, c4, c5, manh, code,
+            _NEI2=NEI2, _INFO=INFO, _DM=DM,
+            _s0=SCATTER[0], _s1=SCATTER[1], _s2=SCATTER[2],
+            _s3=SCATTER[3], _s4=SCATTER[4], _s5=SCATTER[5],
+            _tt=tt, _ttget=tt.get, _board=board,
+            _d0=d0, _d1=d1, _d2=d2, _d3=d3, _d4=d4, _d5=d5):
         ent = _ttget(code)
         if ent is not None and g + ent > bound:
             return g + ent
         nxt = 999
         for nb in _NEI2[blank][prev + 1]:
-            t = board[nb]
+            t = _board[nb]
+            # Manhattan first.  Each partial f below (Manhattan alone,
+            # then + partition A, then max with G) is a lower bound on
+            # the full f, so pruning and next-bound use are exact-safe;
+            # cached residuals are stored +1 (0 = unknown), hence -3.
+            nm = manh + _DM[(t << 8) | (nb << 4) | blank]
+            if nm == 0:
+                if g + 1 <= bound:
+                    return -1
+                if g + 1 < nxt:
+                    nxt = g + 1
+                continue
+            f = g + 1 + nm
+            if f > bound:
+                if f < nxt:
+                    nxt = f
+                continue
             d = blank - nb
             pair, sha, shb = _INFO[t]
             da = d << sha
@@ -254,58 +289,59 @@ def solve(board):
                 nc3 = c3; nc4 = c4; nc5 = c5 + db
             nb20 = nb << 20
             x = nc0 | nb20
-            r0 = d0[x]
-            if r0 == 255:
-                r0 = _s5(0, x)
+            r0 = _d0[x]
+            if r0 == 0:
+                r0 = _s0(x)
             x = nc1 | nb20
-            r1 = d1[x]
-            if r1 == 255:
-                r1 = _s5(1, x)
+            r1 = _d1[x]
+            if r1 == 0:
+                r1 = _s1(x)
             x = nc2 | nb20
-            r2 = d2[x]
-            if r2 == 255:
-                r2 = _s5(2, x)
-            x = nc3 | nb20
-            r3 = d3[x]
-            if r3 == 255:
-                r3 = _s5(3, x)
-            x = nc4 | nb20
-            r4 = d4[x]
-            if r4 == 255:
-                r4 = _s5(4, x)
-            x = nc5 | nb20
-            r5 = d5[x]
-            if r5 == 255:
-                r5 = _s5(5, x)
-            s1 = r0 + r1 + r2
-            s2 = r3 + r4 + r5
-            nm = manh + _DM[(t << 8) | (nb << 4) | blank]
-            h = nm + 2 * (s1 if s1 > s2 else s2)
-            f = g + 1 + h
+            r2 = _d2[x]
+            if r2 == 0:
+                r2 = _s2(x)
+            s1 = r0 + r1 + r2 - 3
+            f += 2 * s1
             if f > bound:
                 if f < nxt:
                     nxt = f
                 continue
-            if nm == 0:
-                return -1
-            board[blank] = t
-            board[nb] = 0
-            r = dfs(g + 1, nb, blank, nc0, nc1, nc2, nc3, nc4, nc5, nm,
+            x = nc3 | nb20
+            r3 = _d3[x]
+            if r3 == 0:
+                r3 = _s3(x)
+            x = nc4 | nb20
+            r4 = _d4[x]
+            if r4 == 0:
+                r4 = _s4(x)
+            x = nc5 | nb20
+            r5 = _d5[x]
+            if r5 == 0:
+                r5 = _s5(x)
+            s2 = r3 + r4 + r5 - 3
+            if s2 > s1:
+                f += 2 * (s2 - s1)
+                if f > bound:
+                    if f < nxt:
+                        nxt = f
+                    continue
+            _board[blank] = t
+            _board[nb] = 0
+            r = dfs(g + 1, bound, nb, blank, nc0, nc1, nc2, nc3, nc4,
+                    nc5, nm,
                     code + (t << (4 * blank)) - (t << (4 * nb)))
-            board[nb] = t
-            board[blank] = 0
+            _board[nb] = t
+            _board[blank] = 0
             if r == -1:
                 return -1
             if r < nxt:
                 nxt = r
         if nxt < 999:
-            lb = nxt - g
-            if tt.get(code, 0) < lb:
-                tt[code] = lb
+            _tt[code] = nxt - g
         return nxt
 
     while True:
-        r = dfs(0, b0, -1, codes[0], codes[1], codes[2], codes[3],
+        r = dfs(0, bound, b0, -1, codes[0], codes[1], codes[2], codes[3],
                 codes[4], codes[5], manh, code0)
         if r == -1:
             return bound
